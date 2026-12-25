@@ -1,0 +1,249 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bucket-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    name: Workflow & Manifest Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Lint GitHub Actions workflows (actionlint)
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          version: 1.7.12
+          shellcheck: true
+
+      - name: Scan git history for secrets (BetterLeaks)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          scan_args=(git /repo --no-banner --redact=100 --exit-code 1)
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git rev-parse --verify --quiet HEAD^2 >/dev/null || {
+              echo "pull_request ref has no HEAD^2 merge parent, failing closed" >&2
+              exit 1
+            }
+            scan_args+=("--log-opts=HEAD^1..HEAD^2")
+          else
+            echo "scanning full repository history"
+          fi
+          docker run --rm --network none \
+            -v "${{ github.workspace }}:/repo:ro" \
+            -w /repo \
+            ghcr.io/betterleaks/betterleaks@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3 \
+            "${scan_args[@]}"
+
+      - name: Validate bucket manifests with Python 3
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          REQUIRED_KEYS = ("version", "description", "homepage", "license", "architecture", "bin", "checkver", "autoupdate")
+          HEX64 = re.compile(r"[0-9a-f]{64}")
+          GITHUB_REPO = re.compile(r"https://github\.com/websanya/[A-Za-z0-9._-]+")
+
+          problems = []
+          manifests = sorted(Path("bucket").glob("*.json"))
+          if not manifests:
+              problems.append("bucket/ contains no manifests")
+
+          for path in manifests:
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+              except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                  problems.append(f"{path}: invalid JSON ({exc})")
+                  continue
+              if not isinstance(data, dict):
+                  problems.append(f"{path}: manifest root is not an object")
+                  continue
+
+              missing = [key for key in REQUIRED_KEYS if key not in data]
+              if missing:
+                  problems.append(f"{path}: missing required keys {', '.join(missing)}")
+
+              version = data.get("version")
+              checkver = data.get("checkver")
+              github_url = checkver.get("github") if isinstance(checkver, dict) else None
+              if not isinstance(github_url, str) or not GITHUB_REPO.fullmatch(github_url):
+                  problems.append(f"{path}: checkver.github must match https://github.com/websanya/<repo>")
+                  expected_prefix = None
+              elif not isinstance(version, str) or not version.strip():
+                  problems.append(f"{path}: version must be a non-empty string")
+                  expected_prefix = None
+              else:
+                  expected_prefix = f"{github_url}/releases/download/v{version}/"
+
+              architecture = data.get("architecture")
+              if isinstance(architecture, dict):
+                  for arch, spec in architecture.items():
+                      if not isinstance(spec, dict):
+                          problems.append(f"{path}: architecture.{arch} is not an object")
+                          continue
+                      url = spec.get("url")
+                      if expected_prefix is not None:
+                          if not isinstance(url, str) or not url.startswith(expected_prefix):
+                              problems.append(f"{path}: architecture.{arch}.url must start with {expected_prefix}")
+                      elif not isinstance(url, str) or not url.startswith("https://"):
+                          problems.append(f"{path}: architecture.{arch}.url must start with https://")
+                      digest = spec.get("hash")
+                      if not isinstance(digest, str) or not HEX64.fullmatch(digest):
+                          problems.append(f"{path}: architecture.{arch}.hash must be 64 lowercase hex characters")
+              elif architecture is not None:
+                  problems.append(f"{path}: architecture must be an object")
+
+              notes = data.get("notes")
+              if notes is not None and not (isinstance(notes, str) and notes.strip()):
+                  problems.append(f"{path}: notes must be a non-empty string when present")
+
+          if problems:
+              for line in problems:
+                  print(line, file=sys.stderr)
+              sys.exit(1)
+          print(f"validated {len(manifests)} manifests")
+          PY
+
+  audit:
+    name: Scoop Manifest Audit (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify release archives against SHA256SUMS.txt and smoke test binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $manifests = @(Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'bucket') -Filter '*.json' -File | Sort-Object Name)
+          if ($manifests.Count -eq 0) {
+            throw "bucket/ contains no manifests"
+          }
+
+          $workRoot = Join-Path $env:RUNNER_TEMP 'scoop-bucket-audit'
+          New-Item -ItemType Directory -Force -Path $workRoot | Out-Null
+
+          foreach ($manifestFile in $manifests) {
+            Write-Host "auditing $($manifestFile.Name)"
+            $manifest = Get-Content -Raw -LiteralPath $manifestFile.FullName | ConvertFrom-Json
+
+            $githubUrl = [string]$manifest.checkver.github
+            if ($githubUrl -notmatch '^https://github\.com/websanya/[A-Za-z0-9._-]+$') {
+              throw "$($manifestFile.Name): checkver.github must match https://github.com/websanya/<repo>"
+            }
+            $releaseBase = "$githubUrl/releases/download/v$($manifest.version)"
+
+            $bins = @($manifest.bin)
+            if ($bins.Count -eq 0) {
+              throw "$($manifestFile.Name): bin list is empty"
+            }
+
+            $work = Join-Path $workRoot $manifestFile.BaseName
+            if (Test-Path -LiteralPath $work) {
+              Remove-Item -Recurse -Force -LiteralPath $work
+            }
+            New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+            $sumsPath = Join-Path $work 'SHA256SUMS.txt'
+            Write-Host "downloading SHA256SUMS.txt from $releaseBase/SHA256SUMS.txt"
+            Invoke-WebRequest -Uri "$releaseBase/SHA256SUMS.txt" -OutFile $sumsPath
+
+            $sums = @{}
+            foreach ($line in Get-Content -LiteralPath $sumsPath) {
+              if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $digest = $Matches[1].ToLowerInvariant()
+                $fileKey = ($Matches[2].Trim() -split '[\\/]')[-1].ToLowerInvariant()
+                $sums[$fileKey] = $digest
+              }
+            }
+            if ($sums.Count -eq 0) {
+              throw "$($manifestFile.Name): SHA256SUMS.txt contained no valid checksums"
+            }
+
+            foreach ($prop in $manifest.architecture.PSObject.Properties) {
+              $arch = $prop.Name
+              $spec = $prop.Value
+              if ($null -eq $spec -or -not $spec.url -or -not $spec.hash) {
+                throw "$($manifestFile.Name): architecture.$arch is missing url or hash"
+              }
+              $url = [string]$spec.url
+              if (-not $url.StartsWith("$releaseBase/")) {
+                throw "$($manifestFile.Name): architecture.$arch URL must start with $releaseBase/"
+              }
+              $expectedHash = ([string]$spec.hash).ToLowerInvariant()
+              $fileName = ($url -split '/')[-1].ToLowerInvariant()
+              if (-not $sums.ContainsKey($fileName)) {
+                throw "$($manifestFile.Name): $fileName missing from SHA256SUMS.txt"
+              }
+              if ($sums[$fileName] -ne $expectedHash) {
+                throw "$($manifestFile.Name): manifest hash for $arch does not match SHA256SUMS.txt"
+              }
+
+              $zipPath = Join-Path $work "$arch.zip"
+              Write-Host "downloading $arch archive from $url"
+              Invoke-WebRequest -Uri $url -OutFile $zipPath
+
+              $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "$($manifestFile.Name): sha256 mismatch for ${arch}: expected $expectedHash, got $actualHash"
+              }
+              Write-Host "sha256 verified against manifest and SHA256SUMS.txt for $arch"
+
+              $extractDir = Join-Path $work $arch
+              Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+
+              foreach ($bin in $bins) {
+                $binPath = Join-Path $extractDir $bin
+                if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
+                  throw "$($manifestFile.Name): bin entry '$bin' is missing from the ${arch} archive"
+                }
+              }
+              Write-Host "all $($bins.Count) bin entries present in the ${arch} archive"
+            }
+
+            if ($bins -contains 'throne-sentinel.exe' -and $bins -contains 'throne-sentineld.exe') {
+              Push-Location -LiteralPath (Join-Path $work '64bit')
+              try {
+                $versionText = (& .\throne-sentinel.exe --version) -join ' '
+                if ($LASTEXITCODE -ne 0) {
+                  throw "throne-sentinel.exe --version exited with code $LASTEXITCODE"
+                }
+                if ($versionText -notmatch [regex]::Escape([string]$manifest.version)) {
+                  throw "throne-sentinel.exe --version '$versionText' did not contain manifest version '$($manifest.version)'"
+                }
+                Write-Host "throne-sentinel --version matched $($manifest.version): $versionText"
+
+                $rulesText = & .\throne-sentineld.exe --print-rules
+                if ($LASTEXITCODE -ne 0) {
+                  throw "throne-sentineld.exe --print-rules exited with code $LASTEXITCODE"
+                }
+                Write-Host "throne-sentineld --print-rules emitted $(@($rulesText).Count) lines"
+              } finally {
+                Pop-Location
+              }
+            }
+          }
