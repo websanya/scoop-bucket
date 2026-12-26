@@ -1,16 +1,16 @@
 {
-    "version": "0.4.1",
+    "version": "0.4.2",
     "description": "Fail-closed firewall guard and controller for Throne",
     "homepage": "https://websanya.github.io/throne-sentinel/",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/websanya/throne-sentinel/releases/download/v0.4.1/throne-sentinel-v0.4.1-windows-amd64.zip",
-            "hash": "6659ac1da4a5bdf3aa987db1bb6c34767219466828f4496c7bcaea492863badc"
+            "url": "https://github.com/websanya/throne-sentinel/releases/download/v0.4.2/throne-sentinel-v0.4.2-windows-amd64.zip",
+            "hash": "c7c6310e3b8b3a39fdf57559650f8b111b30aceda91b4d6b8f009215fb941a87"
         },
         "arm64": {
-            "url": "https://github.com/websanya/throne-sentinel/releases/download/v0.4.1/throne-sentinel-v0.4.1-windows-arm64.zip",
-            "hash": "96cdd360a8c2424d6d92279b39110902794841fc2afc97e115d612f539dac1ec"
+            "url": "https://github.com/websanya/throne-sentinel/releases/download/v0.4.2/throne-sentinel-v0.4.2-windows-arm64.zip",
+            "hash": "379302f5e432f20c517cfeba1e20a34aa70808035f20cdd410e7e8824c5809f8"
         }
     },
     "bin": [
